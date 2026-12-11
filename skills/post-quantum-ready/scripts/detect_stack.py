@@ -110,7 +110,7 @@ class Detector:
         self.components = []
         self.tls_settings = []
         self.key_material = []
-        self.skipped = {'too_large': 0, 'unreadable': 0, 'file_limit': 0}
+        self.skipped = {'too_large': 0, 'unreadable': 0, 'binary': 0, 'symlink': 0, 'file_limit': 0}
         self._seen = set()
 
     # -- recording -------------------------------------------------------
@@ -138,11 +138,17 @@ class Detector:
         count = 0
         for dirpath, dirnames, filenames in os.walk(root):
             # Skip vendored/agent dirs and nested repositories or git worktrees (their own scan root).
-            dirnames[:] = sorted(d for d in dirnames
-                                 if d not in SKIP_DIRS and not (Path(dirpath) / d / '.git').exists())
+            kept = []
+            for d in sorted(dirnames):
+                if (Path(dirpath) / d).is_symlink():
+                    self.skipped['symlink'] += 1
+                elif d not in SKIP_DIRS and not (Path(dirpath) / d / '.git').exists():
+                    kept.append(d)
+            dirnames[:] = kept
             for fname in sorted(filenames):
                 path = Path(dirpath) / fname
                 if path.is_symlink():
+                    self.skipped['symlink'] += 1
                     continue
                 count += 1
                 if count > MAX_FILES:
@@ -161,14 +167,20 @@ class Detector:
             self.skipped['unreadable'] += 1
             return None
         if b'\0' in data[:8192]:
+            self.skipped['binary'] += 1
             return None
         return data.decode('utf-8', errors='replace')
 
     def scan_file(self, label, path, rel):
         name = path.name
         ev = lambda line: f'{label}:{rel}:{line}'  # noqa: E731
-        if is_key_file(name):
+        if is_key_file(name) or looks_like_key(path):
             self.scan_key_file(label, path, rel)
+            return
+        if name.startswith('.env'):
+            text = self.read(path)
+            if text is not None:
+                self.scan_embedded_keys(text, ev)
             return
         handler = FILE_HANDLERS.get(name)
         if handler is None:
@@ -193,6 +205,16 @@ class Detector:
             scan_infra(self, name, rel, text, ev)
         if settings:
             scan_tls_settings(self, name, text, ev)
+        if settings or infra or dockerfile:
+            self.scan_embedded_keys(text, ev)
+
+    def scan_embedded_keys(self, text, ev):
+        # Private keys pasted into config or env files: line and label only, never contents.
+        if '-----BEGIN' not in text:
+            return
+        for m in re.finditer(r'-----BEGIN ([A-Z0-9 ]*PRIVATE KEY)-----', text):
+            line = text.count('\n', 0, m.start()) + 1
+            self.key_material.append({'evidence': ev(line), 'label': m.group(1)})
 
     def scan_key_file(self, label, path, rel):
         if path.suffix.lower() in ('.p12', '.pfx', '.jks', '.keystore'):
@@ -204,10 +226,12 @@ class Detector:
         except OSError:
             self.skipped['unreadable'] += 1
             return
-        for found in dict.fromkeys(re.findall(r'-----BEGIN ([A-Z0-9 ]+)-----', head)):
-            self.key_material.append({'evidence': f'{label}:{rel}', 'label': found})
+        labels = list(dict.fromkeys(re.findall(r'-----BEGIN ([A-Z0-9 ]+)-----', head)))
         if head.startswith('PuTTY-User-Key-File'):
-            self.key_material.append({'evidence': f'{label}:{rel}', 'label': 'PUTTY PRIVATE KEY'})
+            labels.append('PUTTY PRIVATE KEY')
+        # Rails master.key, raw key bytes, DER: still a secret, so list it without opening further.
+        for found in labels or ['no PEM header (treat as secret)']:
+            self.key_material.append({'evidence': f'{label}:{rel}', 'label': found})
 
 
 # -- parsers ---------------------------------------------------------------
@@ -491,6 +515,20 @@ def is_key_file(name):
     return name in KEY_NAMES or name.lower().endswith(KEY_SUFFIXES)
 
 
+def looks_like_key(path):
+    """Custom-named key files (e.g. deploy/github_deploy): peek at the first bytes of extensionless files."""
+    if path.suffix or path.name.startswith('.'):
+        return False
+    try:
+        if path.stat().st_size > 64 * 1024:
+            return False
+        with path.open('rb') as handle:
+            head = handle.read(64)
+    except OSError:
+        return False
+    return head.startswith((b'-----BEGIN ', b'PuTTY-User-Key-File', b'openssh-key-v1'))
+
+
 # -- Dockerfiles -----------------------------------------------------------
 def is_dockerfile(name):
     return name.startswith(('Dockerfile', 'Containerfile')) or name.endswith(('.Dockerfile', '.dockerfile'))
@@ -685,12 +723,17 @@ def group_flags(value):
     tokens = [t for t in re.split(r'[\s:,"\'\[\]]+', value) if t]
     tokens = [re.sub(r'^(tls\.|OpenSSL::SSL::)', '', t) for t in tokens]
     flags = []
-    if any(re.search(r'mlkem|kyber', t, re.I) for t in tokens):
+    pq = [t for t in tokens if re.search(r'mlkem|kyber', t, re.I)]
+    keywords = [t for t in tokens if t.lower() in ('auto', 'default')]
+    classical = [t for t in tokens if t not in pq and t not in keywords]
+    if pq:
         flags.append('pq-group')
-    if 'DEFAULT' in tokens:
+    if any(t.lower() == 'default' for t in tokens):
         flags.append('default-keyword')
-    if not flags and not any(t.lower() in ('auto', 'default') for t in tokens):
+    if not pq and not keywords:
         flags.append('classical-only')
+    if pq and not classical and not keywords:
+        flags.append('no-classical-fallback')
     return flags
 
 
@@ -716,14 +759,40 @@ SETTINGS_PREFILTER = re.compile(
 TEST_PATH = re.compile(r'(^|/)(spec|specs|test|tests|__tests__|testdata|fixtures)/|_test\.go$|_spec\.rb$|\.test\.[jt]s$')
 
 
+def join_continuation(all_lines, idx, limit=20):
+    """Fold a group list written over several lines (gofmt CurveID{...}, YAML '- item' lists) into one line."""
+    line = all_lines[idx]
+    stripped = line.rstrip()
+    following = all_lines[idx + 1: idx + 1 + limit]
+    if re.search(r'CurveID\s*\{[^}]*$', stripped):
+        parts = [stripped]
+        for nxt in following:
+            parts.append(nxt.strip())
+            if '}' in nxt:
+                break
+        return ' '.join(parts)
+    if re.search(r'(curvePreferences|ecdh_curves)\s*:\s*$', stripped):
+        items = []
+        for nxt in following:
+            m = re.match(r'^\s*-\s*["\']?([^"\'\s#]+)', nxt)
+            if not m:
+                break
+            items.append(m.group(1))
+        if items:
+            return f"{stripped} [{', '.join(items)}]"
+    return line
+
+
 def scan_tls_settings(d, name, text, ev):
     if not SETTINGS_PREFILTER.search(text):
         return
     is_test = bool(TEST_PATH.search(ev(0).split(':', 1)[1].rsplit(':', 1)[0]))
     is_caddy = name.startswith('Caddyfile') or name.lower().endswith('.caddyfile')
-    for n, line in lines(text):
+    all_lines = text.splitlines()
+    for n, line in enumerate(all_lines, 1):
         if len(line) > 2000 or not SETTINGS_PREFILTER.search(line):
             continue
+        line = join_continuation(all_lines, n - 1)
         for setting, kind, pattern in SETTING_PATTERNS:
             if setting == 'caddy curves' and not is_caddy:
                 continue

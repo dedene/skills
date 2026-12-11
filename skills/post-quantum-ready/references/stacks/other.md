@@ -37,7 +37,7 @@ MD5_|SHA1_|EVP_md5|EVP_sha1|Kyber|kyber768|oqs
 ```
 
 ## Known pitfalls
-- C/C++: an explicit `SSL_CTX_set1_groups_list` removes OpenSSL 3.5's hybrid default. Group strings with `DEFAULT` behaved unexpectedly in 3.5/3.6 (CVE-2026-2673, per the design notes; re-verify fix versions).
+- C/C++: an explicit `SSL_CTX_set1_groups_list` removes OpenSSL 3.5's hybrid default. Group strings with `DEFAULT` can lose the server's preference on OpenSSL 3.5.0–3.5.5 and 3.6.0–3.6.1 (CVE-2026-2673, fixed in 3.5.6 and 3.6.2; source in `../infra/nginx-openresty.md`).
 - Statically linked BoringSSL/AWS-LC means the OS OpenSSL is irrelevant. Read the vendored version.
 - OTP 28 supports the hybrid groups (from 28.3) but does not prefer them; set `supported_groups` or move to OTP 29.
 - Mobile: app-level TLS settings rarely matter; the OS version on the device decides. Pinning certificates/keys in the app can block future PQ certificates.

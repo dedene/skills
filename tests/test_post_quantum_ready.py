@@ -159,6 +159,66 @@ class DetectInfraTests(unittest.TestCase):
             for section in md.split('\n## ')[1:]:
                 self.assertLessEqual(section.count('\n|') + section.count('\n- '), 40 + 3, section[:40])
 
+    def detect_tmp(self, files):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        for rel, content in files.items():
+            (root / rel).parent.mkdir(parents=True, exist_ok=True)
+            (root / rel).write_bytes(content if isinstance(content, bytes) else content.encode())
+        return root, self.ds.detect([('r', root)])
+
+    def test_secret_files_without_pem_header(self):
+        _, result = self.detect_tmp({
+            'config/master.key': 'CANARY-abc\n',
+            'deploy/github_deploy': '-----BEGIN OPENSSH PRIVATE KEY-----\nQk9EWQ==\n-----END OPENSSH PRIVATE KEY-----\n',
+            'config/app.conf': 'tls_key = """\n-----BEGIN EC PRIVATE KEY-----\nQk9EWQ==\n-----END EC PRIVATE KEY-----\n"""\n',
+        })
+        found = {k['evidence']: k['label'] for k in result['key_material']}
+        self.assertEqual(found['r:config/master.key'], 'no PEM header (treat as secret)')
+        self.assertEqual(found['r:deploy/github_deploy'], 'OPENSSH PRIVATE KEY')
+        self.assertEqual(found['r:config/app.conf:2'], 'EC PRIVATE KEY')
+        self.assertNotIn('CANARY-abc', json.dumps(result))
+        self.assertNotIn('Qk9EWQ', json.dumps(result))
+
+    def test_fixture_master_key_reported(self):
+        self.assertIn({'evidence': 'app:config/master.key', 'label': 'no PEM header (treat as secret)'},
+                      self.app['key_material'])
+
+    def test_multiline_group_lists(self):
+        _, result = self.detect_tmp({
+            'main.go': 'var c = &tls.Config{\n\tCurvePreferences: []tls.CurveID{\n\t\ttls.X25519,\n\t\ttls.CurveP256,\n\t},\n}\n',
+            'traefik.yml': 'tls:\n  options:\n    default:\n      curvePreferences:\n        - CurveP521\n        - CurveP384\n',
+        })
+        by_ev = {s['evidence']: s for s in result['tls_settings']}
+        self.assertIn('classical-only', by_ev['r:main.go:2']['flags'])
+        self.assertIn('X25519', by_ev['r:main.go:2']['value'])
+        self.assertIn('classical-only', by_ev['r:traefik.yml:4']['flags'])
+        self.assertIn('CurveP384', by_ev['r:traefik.yml:4']['value'])
+
+    def test_group_flag_edge_cases(self):
+        _, result = self.detect_tmp({
+            'a.conf': 'ssl_conf_command Groups x25519:default;\nssl_ecdh_curve X25519MLKEM768;\n',
+            'b.go': 'var c = tls.Config{CurvePreferences: []tls.CurveID{tls.X25519MLKEM768, tls.X25519}}\n',
+        })
+        by_ev = {s['evidence']: s['flags'] for s in result['tls_settings']}
+        self.assertIn('default-keyword', by_ev['r:a.conf:1'])
+        self.assertIn('no-classical-fallback', by_ev['r:a.conf:2'])
+        self.assertEqual(by_ev['r:b.go:1'], ['pq-group'])
+
+    def test_binary_and_symlink_skips_counted(self):
+        root, _ = self.detect_tmp({'Dockerfile': b'FROM alpine:3.22\n\x00\x01binary'})
+        (root / 'loop').symlink_to(root)
+        (root / 'link.conf').symlink_to(root / 'Dockerfile')
+        skipped = self.ds.detect([('r', root)])['skipped']
+        self.assertEqual(skipped['binary'], 1)
+        self.assertEqual(skipped['symlink'], 2)
+
+    def test_stage_alias_not_reported(self):
+        _, result = self.detect_tmp({'Dockerfile': 'FROM golang:1.27 AS build\nFROM build AS test\nFROM gcr.io/distroless/static\n'})
+        names = [c['name'] for c in result['components'] if c['kind'] == 'base-image']
+        self.assertEqual(names, ['golang:1.27', 'gcr.io/distroless/static'])
+
     def test_cli_markdown_runs(self):
         out = subprocess.run([sys.executable, '-I', str(DETECT), str(FIXTURES / 'rails_app'),
                               '--related', str(FIXTURES / 'charts_repo'), '--format', 'markdown'],
