@@ -1,5 +1,7 @@
 import importlib.util
 import json
+import os
+import re
 import shutil
 from pathlib import Path
 import subprocess
@@ -191,6 +193,62 @@ class CheckTlsTests(unittest.TestCase):
 
     def test_check_tls_rejects_bad_profile(self):
         self.assertEqual(self.run_script('example.test', '--profile', 'nope').returncode, 2)
+
+
+RECIPE_HEADINGS = ['## Detect', '## Measure', '## Primary sources', '## Crypto-use grep patterns',
+                   '## Known pitfalls', '## Safe change patterns', '## Stable facts']
+
+
+class SkillPackageTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.text = (SKILL / 'SKILL.md').read_text()
+        _, cls.frontmatter, cls.body = cls.text.split('---', 2)
+
+    def test_skill_frontmatter(self):
+        fields = dict(line.split(':', 1) for line in self.frontmatter.strip().splitlines())
+        self.assertEqual(fields['name'].strip(), 'post-quantum-ready')
+        self.assertLessEqual(len(fields['description'].strip()), 1024)
+
+    def test_skill_size(self):
+        self.assertLess(len(self.body.splitlines()), 500)
+
+    def test_referenced_files_exist(self):
+        refs = set(re.findall(r'`((?:references|scripts)/[\w./<>-]+)`', self.text))
+        self.assertGreater(len(refs), 10)
+        for ref in refs:
+            if '<' in ref:
+                continue
+            self.assertTrue((SKILL / ref).exists(), ref)
+
+    def test_every_reference_is_reachable(self):
+        mentioned = self.text
+        for path in (SKILL / 'references').rglob('*.md'):
+            rel = path.relative_to(SKILL).as_posix()
+            folder = rel.rsplit('/', 1)[0] + '/'
+            self.assertTrue(rel in mentioned or folder + '<' in mentioned, rel)
+
+    def test_scripts_executable(self):
+        for script in (SKILL / 'scripts').iterdir():
+            self.assertTrue(os.access(script, os.X_OK), script)
+
+    def test_recipes_have_sections(self):
+        for path in list((SKILL / 'references/stacks').glob('*.md')) + list((SKILL / 'references/infra').glob('*.md')):
+            headings = [l.strip() for l in path.read_text().splitlines() if l.startswith('## ')]
+            self.assertEqual(headings, RECIPE_HEADINGS, path.name)
+
+    def test_no_forbidden_claims(self):
+        for path in SKILL.rglob('*.md'):
+            for line in path.read_text().splitlines():
+                lowered = line.lower()
+                if 'quantum-proof' in lowered:
+                    self.assertRegex(lowered, r'never|not |don.t|avoid', f'{path.name}: {line}')
+                self.assertNotRegex(lowered, r'only (the )?112-bit', f'{path.name}: {line}')
+
+    def test_openai_agent_metadata(self):
+        meta = (SKILL / 'agents/openai.yaml').read_text()
+        self.assertIn('display_name: "Post-Quantum Ready"', meta)
+        self.assertIn('$post-quantum-ready', meta)
 
 
 if __name__ == '__main__':

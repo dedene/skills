@@ -1,0 +1,4 @@
+interface:
+  display_name: "Post-Quantum Ready"
+  short_description: "Assess or migrate a codebase to post-quantum crypto with evidence"
+  default_prompt: "Use $post-quantum-ready to assess this project's post-quantum readiness: detect the stack and versions, measure what runs, research support for those exact versions, and write QUANTUM_SAFE.md without changing code."
