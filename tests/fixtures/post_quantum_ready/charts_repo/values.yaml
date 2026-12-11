@@ -1,0 +1,5 @@
+caddy:
+  image: caddy:2.11.9
+  replicas: 2
+app:
+  image: registry.example.test/app:1.4.0
