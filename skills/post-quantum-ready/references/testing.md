@@ -46,6 +46,16 @@ openssl s_client -connect host:443 -servername host -groups X25519MLKEM768 -brie
 
 Browsers: Chrome DevTools → Security panel shows the key exchange for the page.
 
+### Measuring without touching real hosts
+
+When live handshakes aren't approved, a loopback test inside images that are already local still gives `measured` evidence:
+
+```bash
+docker run --rm --pull=never --network none -v "$PWD/conf:/conf:ro" <terminator-image> sh -c '<start the server with the repo config and a throwaway cert>; openssl s_client -connect 127.0.0.1:443 -groups X25519MLKEM768 -brief </dev/null'
+```
+
+Run it with the repo's config before and after a change. Record which image tag you used; a different flavour of the same tag (alpine vs bookworm) can link a different OpenSSL, so say so in the ledger. Never mount real keys; generate the throwaway cert inside the container.
+
 ## SSH checks
 
 ```bash

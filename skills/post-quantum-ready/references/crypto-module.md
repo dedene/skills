@@ -63,7 +63,7 @@ crypto:
 ## Moving callers without changing behaviour
 
 1. Characterization tests first: round trips, plus a fixture produced by today's code with a throwaway test key.
-2. Move call sites behind the module **with today's algorithms**. Tests pass unchanged.
+2. Move call sites behind the module **with today's algorithms**. Tests pass unchanged. Keep caller-facing signatures stable where you can (keys come from config or a keyring the module loads); if a signature must change, say which callers outside the repo break.
 3. Teach readers the new ID. Tests prove old fixtures and new outputs both work.
 4. Switch the writer by config. Tests prove new writes carry the new ID.
 5. Re-encrypting or re-signing old data is a separate job (`data-at-rest.md`).
