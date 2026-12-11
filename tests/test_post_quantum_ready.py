@@ -58,5 +58,112 @@ class DetectLockfileTests(unittest.TestCase):
             self.assertEqual(find(comps, name), [], name)
 
 
+class DetectInfraTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.ds = load_detect()
+        cls.app = cls.ds.detect([('app', FIXTURES / 'rails_app'), ('charts', FIXTURES / 'charts_repo')])
+
+    def test_dockerfile_arg_resolution(self):
+        images = {c['name']: c for c in self.app['components'] if c['kind'] == 'base-image'}
+        self.assertIn('ruby:4.0.10-slim-trixie', images)
+        self.assertIn('debian:trixie', images['ruby:4.0.10-slim-trixie']['flags'])
+        self.assertIn('debian:bookworm', images['openresty/openresty:1.27.1.2-bookworm']['flags'])
+        self.assertNotIn('base', images)
+        self.assertRegex(images['ruby:4.0.10-slim-trixie']['evidence'], r'^app:Dockerfile:3$')
+
+    def test_unresolved_arg(self):
+        [img] = [c for c in self.app['components'] if c['kind'] == 'base-image' and c['name'] == '${NOPE}']
+        self.assertIsNone(img['version'])
+        self.assertIn('unresolved', img['flags'])
+
+    def test_pinned_groups_flagged(self):
+        result = self.ds.detect([('app', FIXTURES / 'rails_app'), ('node', FIXTURES / 'node_app'),
+                                 ('go', FIXTURES / 'go_service')])
+        by_ev = {s['evidence']: s for s in result['tls_settings']}
+        self.assertIn('classical-only', by_ev['app:config/nginx.conf:4']['flags'])
+        self.assertIn('default-keyword', by_ev['node:server.js:2']['flags'])
+        self.assertIn('classical-only', by_ev['go:main.go:5']['flags'])
+
+    def test_key_material_label_only(self):
+        self.assertIn({'evidence': 'app:keys/server.key', 'label': 'PRIVATE KEY'}, self.app['key_material'])
+        body = 'RklYVFVSRS1OT1QtQS1SRUFMLUtFWS1kby1ub3QtcHJpbnQtdGhpcy1ib2R5'
+        self.assertNotIn(body, json.dumps(self.app))
+        self.assertNotIn(body, self.ds.render_markdown(self.app))
+
+    def test_multi_root(self):
+        comps = self.app['components']
+        [caddy] = [c for c in comps if c['kind'] == 'tls-terminator' and c['name'] == 'caddy']
+        self.assertTrue(caddy['evidence'].startswith('charts:Caddyfile'))
+        self.assertTrue(any(c['kind'] == 'iac' and c['name'] == 'k8s:Ingress'
+                            and c['evidence'] == 'charts:templates/ingress.yaml:2' for c in comps))
+        self.assertTrue(all(c['evidence'].split(':')[0] in ('app', 'charts') for c in comps))
+
+    def test_probes_and_targets(self):
+        commands = [p['command'] for p in self.app['probes']]
+        self.assertIn("docker run --rm ruby:4.0.10-slim-trixie ruby -ropenssl -e "
+                      "'puts OpenSSL::OPENSSL_LIBRARY_VERSION'", commands)
+        self.assertTrue(any('openresty' in t and '1.27.1.2' in t for t in self.app['research_targets']))
+
+    def test_no_research_noise(self):
+        targets = '\n'.join(self.app['research_targets'])
+        self.assertNotIn('bcrypt', targets)
+        self.assertNotIn('${NOPE}', targets)
+        self.assertNotIn('1.27.1.2-bookworm 1.27.1.2-bookworm', targets)
+        [bcrypt] = find(self.app['components'], 'bcrypt', 'package')
+        self.assertIn('not-quantum-relevant', bcrypt['flags'])
+
+    def test_research_targets_deduplicated(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'Dockerfile').write_text('FROM ruby:4.0.10-trixie AS a\nFROM ruby:4.0.10-trixie AS b\n')
+            targets = self.ds.detect([('r', root)])['research_targets']
+            self.assertEqual(len(targets), 1)
+            self.assertIn('r:Dockerfile:1', targets[0])
+
+    def test_skips_nested_repos_and_agent_dirs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'Dockerfile').write_text('FROM ruby:4.0.10-trixie\n')
+            for nested in ('.claude/worktrees/agent-1', 'sub/other-repo'):
+                (root / nested).mkdir(parents=True)
+                (root / nested / '.git').write_text('gitdir: elsewhere\n')
+                (root / nested / 'Dockerfile').write_text('FROM ruby:3.3-bookworm\n')
+            names = [c['name'] for c in self.ds.detect([('r', root)])['components']]
+            self.assertEqual(names, ['ruby:4.0.10-trixie'])
+
+    def test_ruby_ssl_version_false_positives_and_test_flag(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'spec').mkdir()
+            (root / 'lib.rb').write_text('opts[:ssl_version] = nil\nhttp.ssl_version = ssl\n')
+            (root / 'spec' / 'x_spec.rb').write_text('http.ssl_version = :SSLv3\n')
+            settings = self.ds.detect([('r', root)])['tls_settings']
+            self.assertEqual([s['evidence'] for s in settings], ['r:spec/x_spec.rb:1'])
+            self.assertEqual(settings[0]['flags'], ['legacy-protocol', 'test-code'])
+
+    def test_output_capped(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for i in range(300):
+                svc = root / f'svc{i}'
+                svc.mkdir()
+                (svc / 'Dockerfile').write_text(f'FROM alpine:3.{i}\n')
+            md = self.ds.render_markdown(self.ds.detect([('mono', root)]))
+            components = md.split('## TLS settings')[0]
+            self.assertLessEqual(sum('alpine:3.' in line for line in components.splitlines()), 40)
+            self.assertIn('260 more', components)
+            for section in md.split('\n## ')[1:]:
+                self.assertLessEqual(section.count('\n|') + section.count('\n- '), 40 + 3, section[:40])
+
+    def test_cli_markdown_runs(self):
+        out = subprocess.run([sys.executable, '-I', str(DETECT), str(FIXTURES / 'rails_app'),
+                              '--related', str(FIXTURES / 'charts_repo'), '--format', 'markdown'],
+                             capture_output=True, text=True, check=True).stdout
+        for heading in ('## Components', '## TLS settings', '## Key material', '## Probes',
+                        '## Research targets'):
+            self.assertIn(heading, out)
+
+
 if __name__ == '__main__':
     unittest.main()
