@@ -1,5 +1,6 @@
 import importlib.util
 import json
+import shutil
 from pathlib import Path
 import subprocess
 import sys
@@ -163,6 +164,33 @@ class DetectInfraTests(unittest.TestCase):
         for heading in ('## Components', '## TLS settings', '## Key material', '## Probes',
                         '## Research targets'):
             self.assertIn(heading, out)
+
+
+CHECK_TLS = SKILL / 'scripts/check_tls.sh'
+
+
+class CheckTlsTests(unittest.TestCase):
+    def run_script(self, *args):
+        return subprocess.run(['bash', str(CHECK_TLS), *args], capture_output=True, text=True, timeout=30)
+
+    def test_check_tls_syntax(self):
+        self.assertEqual(subprocess.run(['bash', '-n', str(CHECK_TLS)]).returncode, 0)
+
+    @unittest.skipUnless(shutil.which('shellcheck'), 'shellcheck not installed')
+    def test_check_tls_shellcheck(self):
+        result = subprocess.run(['shellcheck', str(CHECK_TLS)], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stdout)
+
+    def test_check_tls_usage_exit_2(self):
+        self.assertEqual(self.run_script().returncode, 2)
+
+    def test_check_tls_rejects_bad_starttls(self):
+        result = self.run_script('db.example.test', '--starttls', 'foo')
+        self.assertEqual(result.returncode, 2)
+        self.assertIn('starttls', result.stderr.lower())
+
+    def test_check_tls_rejects_bad_profile(self):
+        self.assertEqual(self.run_script('example.test', '--profile', 'nope').returncode, 2)
 
 
 if __name__ == '__main__':
