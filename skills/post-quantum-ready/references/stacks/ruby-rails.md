@@ -27,10 +27,11 @@ Negotiated group of a real outbound handshake (openssl gem >= 4.0 has `SSLSocket
 ruby -rnet/http -e 'h=Net::HTTP.new(ARGV[0],443); h.use_ssl=true; h.start{|c| s=c.instance_variable_get(:@socket).io; p [s.ssl_version, s.group]}' example.com
 ```
 
-PQ primitives in the gem (expect an error on releases without them; that's the answer, not a bug to fix):
+PQ primitives in the gem (an error on generate_key means that OpenSSL/gem combination can't do it):
 
 ```sh
-ruby -ropenssl -e 'p OpenSSL::PKey::PKey.method_defined?(:encapsulate); begin; OpenSSL::PKey.generate_key("ML-DSA-65"); puts "ML-DSA ok"; rescue => e; p e; end'
+ruby -ropenssl -e 'p OpenSSL::PKey::PKey.method_defined?(:encapsulate); k = OpenSSL::PKey.generate_key("ML-DSA-65"); puts "ML-DSA sign ok: #{k.verify(nil, k.sign(nil, "m"), "m")}"'
+# don't `p` the key: #inspect/#oid raise on PQ keys even where they work
 ```
 
 What each layer controls:
@@ -94,7 +95,7 @@ Net::SSH\.start|kex:|host_key:|ssh_options|set :ssh_options|keys:\s*\[
 - **Old OpenSSL under a new Ruby.** A `ruby:*-bookworm` image links OpenSSL 3.0.x: no ML-KEM, whatever the Ruby or gem version. Moving to a trixie-based image (OpenSSL 3.5.x) turns on hybrid TLS for outbound clients without code changes. Alpine and distro Rubies differ; measure.
 - **Group/curve pins.** `ctx.ecdh_curves = "prime256v1:secp384r1"` or `ctx.groups = ...` (directly or via `set_params`, `ssl_params`, Faraday/HTTParty `ssl:` options, redis-client `ssl_params`) replaces OpenSSL's default list and drops `X25519MLKEM768`. Net::HTTP itself has no groups setter (its SSL attributes are ca/cert/ciphers/versions/verify), so Net::HTTP, Faraday's net_http adapter and HTTParty follow the OpenSSL defaults unless something sets `OPENSSL_CONF` or monkey-patches `SSLContext`.
 - **`OPENSSL_CONF` / system `openssl.cnf` `Groups =` lines** override defaults process-wide; grep Dockerfiles and the image's `/etc/ssl/openssl.cnf`.
-- **openssl gem lacks PQ primitives.** On gem 4.0.2 with OpenSSL 3.5.5 (measured 2026-12-11), `OpenSSL::PKey.generate_key("ML-DSA-65")` and `"ML-KEM-768"` raise `PKeyError: EVP_PKEY_id`, and `PKey#encapsulate`/`#decapsulate` don't exist. Don't hand-roll ML-KEM/ML-DSA via FFI or shell-outs to the `openssl` CLI; record "blocked on gem release" and keep classical.
+- **openssl gem: signatures yes, KEM not yet.** On gem 4.0.2 with OpenSSL 3.5.5 and 3.5.9 (measured 2026-12-11), `OpenSSL::PKey.generate_key("ML-DSA-65")` / `"SLH-DSA-SHA2-128s"` work, and so do `#sign(nil, data)`, `#verify(nil, sig, data)`, `#public_to_pem`, `#raw_public_key` and `PKey.read` round trips. `#oid` and `#inspect` raise `PKeyError` on these keys, so don't call `p key` when probing (that is what makes them look unsupported). `generate_key("ML-KEM-768")` works but `PKey#encapsulate`/`#decapsulate` don't exist in any release yet, so app-level ML-KEM is blocked on the gem. Never hand-roll ML-KEM via FFI or shell-outs to the `openssl` CLI. Having ML-DSA primitives doesn't make JWTs PQ: the JOSE gems and every verifier still need `ML-DSA-65` / `AKP` support.
 - **net-ssh only offers ML-KEM when it can.** It advertises `mlkem768x25519-sha256` first only if OpenSSL >= 3.5 **and** either the gem has `PKey#decapsulate` or the `net-ssh-ext` gem is installed. Otherwise it silently falls back to curve25519/ECDH. A pinned `kex:` in `ssh_options` (Capistrano `set :ssh_options`) also removes it.
 - **hiredis-client / native drivers** link their own OpenSSL (or the system one), not Ruby's. pg's TLS is negotiated by libpq, so measure libpq's OpenSSL, not Ruby's. The server usually decides the group; see `infra/datastores.md`.
 - **JWT/WebAuthn/SAML can't go PQ from Ruby alone.** No mainstream Ruby JOSE gem supports ML-DSA yet (re-check). WebAuthn algorithms are decided by authenticators; `cose` 1.4.0 registers only ECDSA, EdDSA, RSA-PSS and HMAC. SAML signatures are decided by the IdP. Log these as "wait on ecosystem", not as code changes.
@@ -114,6 +115,7 @@ Net::SSH\.start|kex:|host_key:|ssh_options|set :ssh_options|keys:\s*\[
 
 - openssl gem 4.0.0 renamed `SSLContext#ecdh_curves=` to `#groups=` (old name kept as alias), added `SSLContext#sigalgs=`, `SSLSocket#group` and `#sigalg`; requires OpenSSL >= 1.1.1 — https://github.com/ruby/openssl/blob/master/History.md (verified 2026-12-11)
 - The ruby/openssl changelog has no ML-KEM/ML-DSA/SLH-DSA entries through 4.0.2, the latest release (2026-05-13) — https://github.com/ruby/openssl/releases (verified 2026-12-11)
+- Despite no changelog entry, gem 4.0.2 reaches ML-DSA and SLH-DSA through OpenSSL's generic EVP API: `PKey.generate_key("ML-DSA-65")`, `#sign(nil, m)`/`#verify(nil, sig, m)` and PEM round trips work on OpenSSL 3.5.5 and 3.5.9; `#oid`/`#inspect` raise; no `#encapsulate` — `ruby -ropenssl` probes on macOS (OpenSSL 3.5.5) and `ruby:4.0.10-trixie` (OpenSSL 3.5.9) (measured 2026-12-11)
 - ruby/openssl PR #1062 "Add EVP_PKEY KEM operations" was merged 2026-06-22; it isn't in a released gem as of 4.0.2 — https://github.com/ruby/openssl/pull/1062 (verified 2026-12-11)
 - net-ssh 8.3.0 (2026-12-08) adds `mlkem768x25519-sha256`, offered first when OpenSSL has ML-KEM (3.5+) and the openssl gem has `PKey#decapsulate`, or when the optional `net-ssh-ext` gem is installed — https://github.com/net-ssh/net-ssh/blob/master/CHANGES.txt (verified 2026-12-11)
 - Debian bookworm ships OpenSSL 3.0.x (3.0.20-1~deb12u2); trixie ships 3.5.x (3.5.9-1~deb13u1) — https://sources.debian.org/src/openssl/ (verified 2026-12-11)
