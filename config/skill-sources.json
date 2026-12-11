@@ -45,6 +45,11 @@
     "targets": []
   },
   {
+    "name": "post-quantum-ready",
+    "source": "/Users/peter/Development/Personal/skills/skills/post-quantum-ready",
+    "targets": []
+  },
+  {
     "name": "last30days-local",
     "source": "/Users/peter/Development/Personal/skills/skills/last30days-local",
     "targets": [
