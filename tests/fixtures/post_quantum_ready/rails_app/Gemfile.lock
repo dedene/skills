@@ -1,0 +1,24 @@
+GEM
+  remote: https://rubygems.org/
+  specs:
+    bcrypt (3.1.22)
+    jwt (2.10.3)
+      base64
+    kaminari (1.2.2)
+    net-ssh (7.3.10)
+    openssl (3.3.2)
+    rails (8.1.4.1)
+      actionpack (= 8.1.4.1)
+    ruby-saml (1.18.1)
+    webauthn (3.5.2)
+
+PLATFORMS
+  ruby
+
+DEPENDENCIES
+  bcrypt
+  jwt
+  rails (~> 8.1)
+
+BUNDLED WITH
+   2.7.2

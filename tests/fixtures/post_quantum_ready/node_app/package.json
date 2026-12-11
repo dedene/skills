@@ -1,0 +1,5 @@
+{
+  "name": "node-app",
+  "engines": { "node": ">=22" },
+  "dependencies": { "jsonwebtoken": "^9.0.2", "express": "^4.21.0", "jose": "^5.9.0" }
+}
